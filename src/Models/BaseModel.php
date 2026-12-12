@@ -29,6 +29,14 @@ abstract class BaseModel extends Model
     protected ?string $cachePrefix = null;
 
     /**
+     * Nama field audit pengguna. Field hanya diisi jika nama tersebut tercantum di $allowedFields.
+     * Set ke null untuk menonaktifkannya atau ganti untuk memakai nama kolom lain.
+     */
+    protected ?string $createdByField = 'created_by';
+    protected ?string $updatedByField = 'updated_by';
+    protected ?string $deletedByField = 'deleted_by';
+
+    /**
      * Jika true, record soft-deleted yang cocok dengan kunci pencarian akan di-restore
      * (deleted_at = null) lalu di-update. Jika false (default), record soft-deleted yang cocok
      * dianggap konflik: upsert() mengembalikan gagal, bulkSaveData() menolak barisnya.
@@ -51,11 +59,14 @@ abstract class BaseModel extends Model
      *
      * Hanya ditambahkan jika $allowedFields sudah berisi (agar pengecekan "kosong" di
      * bulkSaveData() tetap berfungsi). Jika model turunan punya initialize() sendiri,
-     * panggil parent::initialize() di dalamnya.
+     * panggil parent::initialize() di dalamnya agar callback audit dan unique key terpasang.
      */
     protected function initialize(): void
     {
         parent::initialize();
+
+        $this->appendCallback($this->beforeInsert, 'setCreatedBy');
+        $this->appendCallback($this->beforeUpdate, 'setUpdatedBy');
 
         if (
             $this->uniqueKey !== null
@@ -64,6 +75,89 @@ abstract class BaseModel extends Model
         ) {
             $this->allowedFields[] = $this->uniqueKey;
         }
+    }
+
+    /**
+     * Tambahkan callback internal tanpa menghapus callback yang didaftarkan model turunan.
+     *
+     * @param list<string> $callbacks
+     */
+    private function appendCallback(array &$callbacks, string $callback): void
+    {
+        if (! in_array($callback, $callbacks, true)) {
+            $callbacks[] = $callback;
+        }
+    }
+
+    /**
+     * Isi field pembuat dengan ID pengguna Shield yang sedang login.
+     *
+     * @param array{data: array} $eventData
+     *
+     * @return array{data: array}
+     */
+    protected function setCreatedBy(array $eventData): array
+    {
+        return $this->setAuditUser($eventData, $this->createdByField);
+    }
+
+    /**
+     * Isi field pengubah dengan ID pengguna Shield yang sedang login.
+     *
+     * @param array{data: array} $eventData
+     *
+     * @return array{data: array}
+     */
+    protected function setUpdatedBy(array $eventData): array
+    {
+        return $this->setAuditUser($eventData, $this->updatedByField);
+    }
+
+    /**
+     * @param array{data: array} $eventData
+     * @param string|null      $field
+     *
+     * @return array{data: array}
+     */
+    private function setAuditUser(array $eventData, ?string $field): array
+    {
+        if (
+            $field !== null
+            && in_array($field, $this->allowedFields, true)
+            && ($userId = $this->currentUserId()) !== null
+        ) {
+            $eventData['data'][$field] = $userId;
+        }
+
+        return $eventData;
+    }
+
+    /**
+     * @return int|string|null
+     */
+    protected function currentUserId(): int|string|null
+    {
+        return auth()->id();
+    }
+
+    /**
+     * Tambahkan ID pengguna ke data soft delete jika field audit diaktifkan.
+     *
+     * @param array $data
+     *
+     * @return array
+     */
+    protected function setDeletedBy(array $data): array
+    {
+        if (
+            $this->deletedByField !== null
+            && in_array($this->deletedByField, $this->allowedFields, true)
+            && ($userId = $this->currentUserId()) !== null
+        ) {
+            $data[$this->deletedByField] = $userId;
+        }
+
+        return $data;
     }
 
     /**
@@ -1002,6 +1096,41 @@ abstract class BaseModel extends Model
         }
 
         return $result;
+    }
+
+    /**
+     * Sertakan deleted_by pada soft delete, mengikuti perilaku doDelete() CI4.
+     */
+    protected function doDelete($id = null, bool $purge = false)
+    {
+        $set     = [];
+        $builder = $this->builder();
+
+        if (is_array($id) && $id !== []) {
+            $builder = $builder->whereIn($this->primaryKey, $id);
+        }
+
+        if ($this->useSoftDeletes && ! $purge) {
+            if ($builder->getCompiledQBWhere() === []) {
+                throw new DatabaseException(
+                    'Deletes are not allowed unless they contain a "where" or "like" clause.',
+                );
+            }
+
+            $builder->where($this->deletedField);
+
+            $set[$this->deletedField] = $this->setDate();
+
+            if ($this->useTimestamps && $this->updatedField !== '') {
+                $set[$this->updatedField] = $this->setDate();
+            }
+
+            $set = $this->setDeletedBy($set);
+
+            return $builder->update($set);
+        }
+
+        return $builder->delete();
     }
 
     // ------------------------------------------------------------------

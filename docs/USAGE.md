@@ -34,7 +34,10 @@ class StudentModel extends BaseModel
 {
     protected $table         = 'peserta_didik';
     protected $primaryKey    = 'id';
-    protected $allowedFields = ['nama', 'nisn', 'sekolah_id', 'tanggal_lahir'];
+    protected $allowedFields = [
+        'nama', 'nisn', 'sekolah_id', 'tanggal_lahir',
+        'created_by', 'updated_by', 'deleted_by',
+    ];
 
     // WAJIB didaftarkan supaya UUID otomatis terisi saat insert
     protected $beforeInsert  = ['generateUuidIfEmpty'];
@@ -42,6 +45,17 @@ class StudentModel extends BaseModel
 ```
 
 > Kalau sub-class-mu sudah punya `$beforeInsert` sendiri untuk keperluan lain, tambahkan `'generateUuidIfEmpty'` ke array yang sama — jangan di-override jadi array baru yang menghilangkan hook lain.
+> Jika sub-class-mu meng-override `initialize()`, panggil `parent::initialize()` agar callback audit BaseModel ikut terpasang.
+
+Jika kolom audit dicantumkan di `$allowedFields`, BaseModel otomatis mengisi `created_by` saat insert, `updated_by` saat update, dan `deleted_by` saat soft delete menggunakan ID pengguna Shield yang login. Nama kolom dapat diubah atau dinonaktifkan pada model:
+
+```php
+protected ?string $createdByField = 'dibuat_oleh';
+protected ?string $updatedByField = 'diubah_oleh';
+protected ?string $deletedByField = null; // nonaktifkan deleted_by
+```
+
+Pastikan kolom yang digunakan juga tercantum di `$allowedFields` dan tersedia di tabel. Tanpa pengguna Shield yang login, nilai audit tidak ditimpa. Hard delete tidak menyimpan `deleted_by` karena barisnya dihapus permanen.
 
 ## Migrasi tabel
 
