@@ -158,12 +158,6 @@ Jangan wajibkan `$uniqueKey` unik di database tanpa menambahkan UNIQUE constrain
 
 BaseModel dapat mengisi field audit saat insert, update, dan soft delete:
 
-Pengisian audit pengguna dinonaktifkan secara default. Aktifkan di model turunan jika diperlukan:
-
-```php
-protected bool $useAuditUser = true;
-```
-
 | Event | Properti callback | Hasil |
 |---|---|---|
 | Insert | `$createdByField` | ID pengguna saat ini |
@@ -176,7 +170,6 @@ Nama field dapat diubah atau dinonaktifkan:
 protected ?string $createdByField = 'created_by';
 protected ?string $updatedByField = 'updated_by';
 protected ?string $deletedByField = 'deleted_by';
-protected bool $useAuditUser = true;
 
 // Contoh menonaktifkan audit update:
 protected ?string $updatedByField = null;
