@@ -103,7 +103,9 @@ abstract class BaseModel extends Model
      */
     protected function setCreatedBy(array $eventData): array
     {
-        return $this->setAuditUser($eventData, $this->createdByField);
+        $eventData = $this->setAuditUser($eventData, $this->createdByField);
+
+        return $this->setAuditUser($eventData, $this->updatedByField);
     }
 
     /**
