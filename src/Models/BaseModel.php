@@ -37,6 +37,11 @@ abstract class BaseModel extends Model
     protected ?string $deletedByField = 'deleted_by';
 
     /**
+     * Aktifkan pengisian field audit pengguna.
+     */
+    protected bool $useAuditUser = false;
+
+    /**
      * Jika true, record soft-deleted yang cocok dengan kunci pencarian akan di-restore
      * (deleted_at = null) lalu di-update. Jika false (default), record soft-deleted yang cocok
      * dianggap konflik: upsert() mengembalikan gagal, bulkSaveData() menolak barisnya.
@@ -122,7 +127,8 @@ abstract class BaseModel extends Model
     private function setAuditUser(array $eventData, ?string $field): array
     {
         if (
-            $field !== null
+            $this->useAuditUser
+            && $field !== null
             && in_array($field, $this->allowedFields, true)
             && ($userId = $this->currentUserId()) !== null
         ) {
@@ -150,7 +156,8 @@ abstract class BaseModel extends Model
     protected function setDeletedBy(array $data): array
     {
         if (
-            $this->deletedByField !== null
+            $this->useAuditUser
+            && $this->deletedByField !== null
             && in_array($this->deletedByField, $this->allowedFields, true)
             && ($userId = $this->currentUserId()) !== null
         ) {
