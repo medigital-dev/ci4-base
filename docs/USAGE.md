@@ -160,7 +160,7 @@ BaseModel dapat mengisi field audit saat insert, update, dan soft delete:
 
 | Event | Properti callback | Hasil |
 |---|---|---|
-| Insert | `$createdByField` | ID pengguna saat ini |
+| Insert | `$createdByField`, `$updatedByField` | ID pengguna saat ini |
 | Update | `$updatedByField` | ID pengguna saat ini |
 | Soft delete | `$deletedByField` | ID pengguna saat ini |
 

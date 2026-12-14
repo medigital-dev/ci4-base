@@ -29,7 +29,7 @@ final class BaseModelAuditTest extends TestCase
         $model->enableAuditUser();
 
         $this->assertSame(
-            ['data' => ['created_by' => 17]],
+            ['data' => ['created_by' => 17, 'updated_by' => 17]],
             $model->applyCreatedBy(['data' => ['created_by' => 3]])
         );
         $this->assertSame(
