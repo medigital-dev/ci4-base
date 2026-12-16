@@ -3,6 +3,7 @@
 namespace MedigitalDev\Ci4Base\Models;
 
 use CodeIgniter\Database\Exceptions\DatabaseException;
+use CodeIgniter\Entity\Entity;
 use CodeIgniter\Model;
 use Override;
 
@@ -38,8 +39,27 @@ abstract class BaseModel extends Model
 
     /**
      * Aktifkan pengisian field audit pengguna.
+     *
+     * Cakupan:
+     *  - insert()/save()/upsert()/saveData()/insertData(): created_by + updated_by diisi saat insert,
+     *    hanya updated_by saat update (lewat callback beforeInsert/beforeUpdate).
+     *  - bulkSaveData(): diisi manual oleh applyBulkAudit(), karena insertBatch()/updateBatch()
+     *    tidak memicu event model.
+     *  - delete() soft delete: deleted_by diisi oleh doDelete().
+     *  - insertBatch()/updateBatch() yang dipanggil LANGSUNG tidak memicu audit.
+     *
+     * Field audit baru diisi jika namanya ada di $allowedFields (opt-in per model, sekaligus
+     * mencegah error "unknown column" pada tabel yang tidak punya kolom audit) dan
+     * currentUserId() mengembalikan nilai non-null. Untuk job CLI/cron, override currentUserId().
      */
     protected bool $useAuditUser = false;
+
+    /**
+     * Jika true (default) dan $useAuditUser aktif, $createdByField dibuang dari data update
+     * sehingga tidak bisa tertimpa lewat update()/upsert()/bulkSaveData(). Set false jika
+     * memang ada kebutuhan sah untuk mengubah pembuat record.
+     */
+    protected bool $protectCreatedBy = true;
 
     /**
      * Jika true, record soft-deleted yang cocok dengan kunci pencarian akan di-restore
@@ -117,6 +137,10 @@ abstract class BaseModel extends Model
      */
     protected function setUpdatedBy(array $eventData): array
     {
+        if ($this->useAuditUser && $this->protectCreatedBy && $this->createdByField !== null) {
+            unset($eventData['data'][$this->createdByField]);
+        }
+
         return $this->setAuditUser($eventData, $this->updatedByField);
     }
 
@@ -141,11 +165,73 @@ abstract class BaseModel extends Model
     }
 
     /**
+     * ID pengguna yang dicatat sebagai pelaku. Default: pengguna Shield yang sedang login,
+     * atau null jika Shield tidak terpasang / tidak ada yang login (field audit tidak disentuh).
+     *
+     * Override di model turunan untuk konteks tanpa sesi, mis. job CLI/cron:
+     *   return is_cli() ? 1 : parent::currentUserId(); // 1 = ID user "system"
+     *
      * @return int|string|null
      */
     protected function currentUserId(): int|string|null
     {
+        if (! function_exists('auth')) {
+            return null;
+        }
+
         return auth()->id();
+    }
+
+    /**
+     * Kolom yang di-set null saat record soft-deleted di-restore: deleted_at, dan deleted_by
+     * jika field audit aktif (supaya tidak tertinggal ID pengguna yang menghapus sebelumnya).
+     *
+     * @return array<string, null>
+     */
+    private function restoreFields(): array
+    {
+        $fields = [$this->deletedField => null];
+
+        if (
+            $this->useAuditUser
+            && $this->deletedByField !== null
+            && in_array($this->deletedByField, $this->allowedFields, true)
+        ) {
+            $fields[$this->deletedByField] = null;
+        }
+
+        return $fields;
+    }
+
+    /**
+     * Isi field audit pada baris bulkSaveData() (insertBatch/updateBatch tidak memicu event model).
+     * Dipanggil SETELAH penyaringan kolom; field audit hanya diisi jika ada di $allowedFields.
+     *
+     * @param array $toInsert Baris insert (diubah by-reference)
+     * @param array $toUpdate Baris update (diubah by-reference)
+     */
+    private function applyBulkAudit(array &$toInsert, array &$toUpdate): void
+    {
+        if (! $this->useAuditUser || ($userId = $this->currentUserId()) === null) {
+            return;
+        }
+
+        $fill = function (array &$rows, array $fields) use ($userId): void {
+            $fields = array_filter(
+                $fields,
+                fn($f) => $f !== null && in_array($f, $this->allowedFields, true)
+            );
+
+            foreach ($rows as &$row) {
+                foreach ($fields as $f) {
+                    $row[$f] = $userId;
+                }
+            }
+            unset($row);
+        };
+
+        $fill($toInsert, [$this->createdByField, $this->updatedByField]);
+        $fill($toUpdate, [$this->updatedByField]);
     }
 
     /**
@@ -331,7 +417,7 @@ abstract class BaseModel extends Model
                 if (!$this->restoreSoftDeleted) {
                     return $this->upsertFailure('Record yang cocok berstatus soft-deleted dan $restoreSoftDeleted = false.', $data);
                 }
-                $data[$this->deletedField] = null;
+                $data = array_merge($data, $this->restoreFields());
             }
 
             $data[$this->primaryKey] = $existingPk;
@@ -367,67 +453,57 @@ abstract class BaseModel extends Model
 
     /**
      * Override save() bawaan CI4:
-     *  - Jika model punya $uniqueKey dan nilainya kosong, isi otomatis dengan UUID baru
-     *    (atau pertahankan nilai milik record existing saat update).
+     *  - UUID ($uniqueKey) diisi HANYA jika penyimpanan ini berupa INSERT, $uniqueKey adalah
+     *    string yang terisi, dan nilainya belum ada di $row (null / string kosong dianggap belum ada).
+     *    Pada UPDATE, $row tidak disentuh (kolom UUID tidak ikut di-UPDATE, nilai lama tetap).
+     *  - Insert/update ditentukan dengan shouldUpdate() milik CI4, jadi keputusannya sama persis
+     *    dengan yang diambil parent::save().
      *  - Setelah sukses, bersihkan cache terkait (lihat cleanRelatedCache()), sama seperti upsert().
      */
     #[Override]
     public function save($row): bool
     {
-        $insertIdBefore = $this->insertID;
+        $hasUniqueKey = is_string($this->uniqueKey) && $this->uniqueKey !== '';
 
-        if ($this->uniqueKey !== null && (is_array($row) || is_object($row))) {
+        // Baris kosong / Entity tanpa perubahan di-skip oleh CI4 (return true); jangan diisi UUID.
+        $canWrite = match (true) {
+            is_array($row)         => $row !== [],
+            $row instanceof Entity => $row->hasChanged(),
+            is_object($row)        => true,
+            default                => false,
+        };
+
+        $isInsert = $canWrite && ! $this->shouldUpdate($row);
+
+        if ($hasUniqueKey && $isInsert && $this->isBlankMatchValue($this->rowValue($row, $this->uniqueKey))) {
+            $uuid = $this->generateUniqueKey($this->uniqueKey);
+
             if (is_array($row)) {
-                $data = $row;
-            } elseif (is_callable([$row, 'toRawArray'])) {
-                $data = $row->toRawArray();
+                $row[$this->uniqueKey] = $uuid;
             } else {
-                $data = get_object_vars($row);
-
-                if (!array_key_exists($this->uniqueKey, $data)) {
-                    $data[$this->uniqueKey] = $row->{$this->uniqueKey} ?? null;
-                }
-                if (!array_key_exists($this->primaryKey, $data)) {
-                    $data[$this->primaryKey] = $row->{$this->primaryKey} ?? null;
-                }
-            }
-
-            if ($this->isBlankMatchValue($data[$this->uniqueKey] ?? null)) {
-                $uniqueKey = null;
-                $primaryKey = $data[$this->primaryKey] ?? null;
-
-                if (!$this->isBlankMatchValue($primaryKey)) {
-                    $existing = $this->asArray()->withDeleted()->find($primaryKey);
-                    $uniqueKey = $existing[$this->uniqueKey] ?? null;
-                }
-
-                if ($this->isBlankMatchValue($uniqueKey)) {
-                    $uniqueKey = $this->generateUniqueKey($this->uniqueKey);
-                }
-
-                if (is_array($row)) {
-                    $row[$this->uniqueKey] = $uniqueKey;
-                } else {
-                    $row->{$this->uniqueKey} = $uniqueKey;
-                }
+                $row->{$this->uniqueKey} = $uuid;
             }
         }
 
         $result = parent::save($row);
 
         if ($result) {
-            if ($this->uniqueKey !== null && (is_array($row) || is_object($row))) {
-                // insertID hanya berubah kalau CI4 benar-benar melakukan insert pada panggilan ini
-                $inserted = $this->insertID !== $insertIdBefore;
-                $key      = is_array($row) ? ($row[$this->uniqueKey] ?? null) : ($row->{$this->uniqueKey} ?? null);
-
-                $this->trackInsertedUniqueKey($inserted ? $key : null);
+            if ($hasUniqueKey && $canWrite) {
+                $this->trackInsertedUniqueKey($isInsert ? $this->rowValue($row, $this->uniqueKey) : null);
             }
 
             $this->cleanRelatedCache();
         }
 
         return $result;
+    }
+
+    /**
+     * Baca nilai satu field dari array atau object/Entity; null jika tidak ada.
+     */
+    private function rowValue(array|object $row, string $field): mixed
+    {
+        return is_array($row) ? ($row[$field] ?? null) : ($row->{$field} ?? null);
     }
 
     private function trackInsertedUniqueKey(mixed $key): void
@@ -674,7 +750,7 @@ abstract class BaseModel extends Model
                     $row[$this->uniqueKey] = $existing[$this->uniqueKey];
                 }
                 if (isset($restore[$pk])) {
-                    $row[$this->deletedField] = null;
+                    $row = array_merge($row, $this->restoreFields());
                 }
             }
             unset($row);
@@ -698,11 +774,20 @@ abstract class BaseModel extends Model
             }
         }
         foreach ($toUpdate as $k => $row) {
+            // created_by tidak boleh berubah saat update
+            if ($this->useAuditUser && $this->protectCreatedBy && $this->createdByField !== null) {
+                unset($row[$this->createdByField]);
+            }
+
             $toUpdate[$k] = array_intersect_key($row, $allowedMap);
             if (count($toUpdate[$k]) <= 1) { // hanya primary key: tidak ada yang diupdate
                 unset($toUpdate[$k]);
             }
         }
+
+        // Audit pengguna diisi setelah penyaringan, agar baris "hanya primary key" tidak ikut
+        // ter-update hanya karena updated_by.
+        $this->applyBulkAudit($toInsert, $toUpdate);
 
         // Eksekusi dalam satu transaksi
         $this->db->transBegin();
@@ -1109,6 +1194,9 @@ abstract class BaseModel extends Model
 
     /**
      * Sertakan deleted_by pada soft delete, mengikuti perilaku doDelete() CI4.
+     *
+     * Soft delete tanpa klausa where/like SELALU melempar DatabaseException (disengaja, mencegah
+     * terhapusnya seluruh tabel). deleted_by diisi lewat setDeletedBy() sesuai $useAuditUser.
      */
     protected function doDelete($id = null, bool $purge = false)
     {
