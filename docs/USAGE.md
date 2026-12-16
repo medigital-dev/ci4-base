@@ -110,6 +110,10 @@ Konfigurasi dasarnya:
 | `$createdByField` | Kolom audit pembuat |
 | `$updatedByField` | Kolom audit pengubah |
 | `$deletedByField` | Kolom audit penghapus |
+| `$useAuditUser` | Aktifkan pengisian field audit pengguna; default `false` |
+| `$protectCreatedBy` | Cegah field `$createdByField` berubah saat update; default `true` |
+
+Audit tidak aktif secara default. Untuk mengaktifkannya, set `$useAuditUser = true`. Field audit hanya diisi jika field tersebut juga terdaftar dalam `$allowedFields`.
 
 Jika model turunan mengoverride `initialize()`, wajib memanggil `parent::initialize()`:
 
@@ -150,19 +154,20 @@ $this->forge->addUniqueKey('email');
 $this->forge->createTable('students');
 ```
 
-Jangan wajibkan `$uniqueKey` unik di database tanpa menambahkan UNIQUE constraint. Constraint database mencegah benturan konkuren dan BaseModel akan mencoba pencarian ulang satu kali jika insert gagal karena race condition.
+Tambahkan UNIQUE constraint pada `$uniqueKey` (dan pada kolom pencocokan lain yang harus unik). Pemeriksaan UUID di aplikasi tidak mencegah benturan konkuren. `upsert()` mencoba ulang proses satu kali setelah `DatabaseException`; jika percobaan ulang juga gagal, exception diteruskan.
 
 ---
 
 ## Audit pengguna
 
-BaseModel dapat mengisi field audit saat insert, update, dan soft delete:
+Audit pengguna bersifat opt-in: set `$useAuditUser = true` agar BaseModel mengisi field audit saat insert, update, dan soft delete. Nilai default-nya `false`.
 
-| Event | Properti callback | Hasil |
+| Operasi | Field | Perilaku |
 |---|---|---|
-| Insert | `$createdByField`, `$updatedByField` | ID pengguna saat ini |
-| Update | `$updatedByField` | ID pengguna saat ini |
-| Soft delete | `$deletedByField` | ID pengguna saat ini |
+| Insert melalui `insert()`, `save()`, atau `upsert()` | `$createdByField`, `$updatedByField` | ID pengguna saat ini |
+| Update melalui `update()`, `save()`, atau `upsert()` | `$updatedByField` | ID pengguna saat ini |
+| `bulkSaveData()` | Field insert/update yang sesuai | Diisi manual karena operasi batch tidak memicu event model |
+| Soft delete melalui `delete()` / `deleteBy()` | `$deletedByField` | ID pengguna saat ini |
 
 Nama field dapat diubah atau dinonaktifkan:
 
@@ -184,16 +189,18 @@ Field hanya ditulis jika:
 2. nama field tercantum di `$allowedFields`;
 3. `auth()->id()` mengembalikan nilai.
 
-Override untuk sumber pengguna khusus:
+Untuk job CLI/cron atau sumber pengguna khusus, override `currentUserId()`. Default mengembalikan ID pengguna Shield yang sedang login, atau `null` bila fungsi `auth()` tidak tersedia atau tidak ada pengguna login:
 
 ```php
 protected function currentUserId(): int|string|null
 {
-    return session('user_id');
+    return is_cli() ? 1 : parent::currentUserId(); // 1 = ID pengguna sistem
 }
 ```
 
-Hard delete tidak mengisi field `deleted_by`.
+`insertBatch()` dan `updateBatch()` yang dipanggil langsung tidak mengisi audit melalui BaseModel. Hard delete tidak mengisi `deleted_by`.
+
+Saat `$useAuditUser` aktif, `$protectCreatedBy = true` (default) membuang `$createdByField` dari data update agar nilai pembuat tidak tertimpa. Set ke `false` hanya bila aplikasi memang mengizinkan perubahan tersebut. Saat restore soft-deleted, `deleted_at` di-set `null`; `deleted_by` juga di-set `null` bila audit aktif dan field tersebut diizinkan.
 
 ---
 
@@ -248,11 +255,12 @@ Override method bawaan CI4.
 
 Perilaku:
 
-- menghasilkan UUID jika model memiliki `$uniqueKey` dan nilainya kosong;
-- mempertahankan `$uniqueKey` record existing saat meng-update berdasarkan primary key;
+- menghasilkan UUID hanya saat CI4 menentukan operasi sebagai INSERT, `$uniqueKey` adalah string non-kosong, dan nilainya belum ada pada row;
+- menentukan INSERT/UPDATE memakai `shouldUpdate()` CI4, sama seperti keputusan `parent::save()`;
+- pada UPDATE tidak mencari atau mengisi otomatis `$uniqueKey` dari record database; field unique key yang secara eksplisit disertakan dalam row tetap mengikuti perilaku update CI4 dan `$allowedFields`;
 - menjalankan callback insert/update CI4;
-- membersihkan cache jika penulisan berhasil;
-- melacak UUID hasil insert untuk `getInsertedUniqueId()`.
+- memanggil pembersihan cache jika `parent::save()` mengembalikan `true`;
+- melacak UUID insert untuk `getInsertedUniqueId()` jika row dapat ditulis.
 
 ```php
 $saved = $students->save([
@@ -275,7 +283,7 @@ $saved = $students->save([
 ]);
 ```
 
-Jika object memiliki method `toRawArray()`, method tersebut dipakai untuk memeriksa dan melengkapi key. Jika tidak, `get_object_vars()` dipakai.
+Jika `$uniqueKey` kosong saat INSERT, BaseModel menambahkan UUID ke array atau object sebelum memanggil CI4. Untuk `CodeIgniter\Entity\Entity`, UUID hanya dibuat jika Entity memiliki perubahan; Entity tanpa perubahan dan array kosong tidak mendapat UUID otomatis. Operasi no-op tetap mengikuti return CI4 dan tidak mengubah tracker UUID.
 
 ### `upsert(array $data, ?string $whereKey = null, ?string $return = null): mixed`
 
@@ -352,13 +360,17 @@ $uuid = $students->upsert(
 );
 ```
 
-`$return` dapat berupa key di `$data`, primary key, unique key, atau nama di `$allowedFields`. Return yang tidak dikenal menghasilkan `InvalidArgumentException`. Jika upsert gagal, `$return` mengembalikan `null`; detail kegagalan tersedia pada `$result` atau `$this->errors()`.
+`$return` dapat berupa key di `$data`, primary key, unique key, atau nama di `$allowedFields`. Return yang tidak dikenal menghasilkan `InvalidArgumentException` sebelum penulisan database. Jika `$return` digunakan dan upsert gagal, hasil langsungnya `null`, sehingga gunakan pemanggilan tanpa `$return` bila perlu membaca status dan pesan kegagalan pada array hasil.
 
-Record soft-deleted:
+Record soft-deleted ikut dicari, baik melalui `$whereKey`, primary key, maupun `$uniqueKey`. Jika record cocok ditemukan:
 
 - Default `$restoreSoftDeleted = false`: upsert mengembalikan gagal.
-- Jika `true`: kolom deleted field di-set `null` dan data di-update.
-- Kolom deleted field harus tersedia di `$allowedFields` agar restore dapat tersimpan.
+- Jika `true`: kolom `$deletedField` di-set `null` dan data di-update; `deleted_by` juga direset bila audit aktif.
+- Untuk restore melalui `upsert()`, `$deletedField` harus tercantum di `$allowedFields` agar nilai `null` tidak dibuang oleh filter CI4.
+
+Urutan pencarian tepatnya: jika `$whereKey` diberikan, cari dengan pola tersebut lalu fallback ke `$uniqueKey` (primary key di `$data` tidak diperiksa terpisah, kecuali dijadikan bagian pola). Jika `$whereKey` tidak diberikan, cari berdasarkan primary key di `$data`, lalu fallback ke `$uniqueKey`.
+
+`upsert()` mencoba ulang sekali setelah `DatabaseException`. Ini berguna untuk menangani benturan insert konkuren, tetapi exception kedua tetap diteruskan sehingga kesalahan database lain tidak disembunyikan.
 
 ### `saveData(array $data, ?string $whereKey = null, ?string $return = null): mixed`
 
@@ -480,6 +492,7 @@ $deleted = $students->deleteBy('email', 'budi@example.com');
 ```
 
 Dengan `$useSoftDeletes = true`, ini menjalankan soft delete. Dengan soft delete nonaktif, record dihapus permanen menurut perilaku CI4. Cache dibersihkan jika hasil delete bernilai true.
+CI4 menolak soft delete tanpa klausa `where` atau `like`; `deleteBy()` membangun klausa `where` sebelum menghapus. Return tetap `true` bila operasi berhasil dijalankan meskipun tidak ada row yang cocok.
 
 ### `search(array|string $fields, string $keyword): static`
 
@@ -551,9 +564,9 @@ Definisi hasil:
 | `inserted` | Jumlah row baru yang diinsert |
 | `updated` | Jumlah record existing yang diupdate |
 | `skipped` | Duplikat dalam input atau row ditolak pada mode non-strict |
-| `rejected` | Index baris yang ditolak |
+| `rejected` | Key/index asli baris yang ditolak |
 
-Jika `$matchField = null`, semua baris diperlakukan sebagai insert.
+Jika `$matchField = null` atau string kosong, semua baris diperlakukan sebagai insert dan tidak ada pencarian existing maupun deduplikasi antarbaris.
 
 Pola `$matchField` mendukung mini-DSL:
 
@@ -563,15 +576,18 @@ $model->bulkSaveData($rows, 'email|username&school_id');
 
 Aturan pencocokan:
 
-- nilai dinormalisasi `trim()` dan `lowercase()` secara default;
+- pola kosong atau `null` menjadikan operasi insert-only (tidak mencari record existing);
+- kandidat existing diambil menggunakan field pada grup AND pertama, lalu kecocokan seluruh grup diperiksa di PHP;
+- nilai dinormalisasi `trim()` dan `lowercase()` untuk pencocokan di PHP secara default;
 - nilai kosong tidak pernah dipakai untuk pencocokan;
 - semua grup AND harus cocok;
 - dalam satu grup OR, cukup salah satu field cocok;
+- setiap baris harus memiliki setidaknya satu nilai tidak kosong pada setiap grup OR;
 - satu baris tidak boleh cocok dengan lebih dari satu record;
 - baris soft-deleted ditolak kecuali `$restoreSoftDeleted = true`;
-- jika row duplikat memiliki pencocokan yang sama, baris terakhir menang.
+- saat `$matchField` digunakan, baris baru yang memiliki identitas pencocokan sama digabung dengan baris terakhir menang; identitas untuk setiap grup dibuat dari field pertama yang terisi pada grup tersebut.
 
-Normalisasi dapat dioverride:
+Normalisasi pencocokan di PHP dapat dioverride:
 
 ```php
 protected function normalizeMatchValue(mixed $value): string
@@ -600,7 +616,7 @@ Baris diproses dalam satu transaksi database:
 - baris ditolak juga dihitung pada `skipped`;
 - record lain yang valid tetap diproses.
 
-Keadaan `$allowedFields = []` akan melempar `LogicException` karena bulk method tidak dapat menyaring mass assignment.
+Keadaan `$allowedFields = []` akan melempar `LogicException` karena bulk method tidak dapat menyaring mass assignment. Baris input yang bukan array atau pola yang salah format menghasilkan `InvalidArgumentException`. Dalam mode non-strict, baris yang ditolak dihitung sebagai `skipped`, sementara key/index aslinya dicatat di `rejected`.
 
 ---
 
@@ -633,7 +649,7 @@ Pengecekan ini termasuk record soft-deleted.
 
 ### `getInsertedUniqueId(): ?string`
 
-Mengembalikan unique key dari penulisan insert terakhir melalui `save()`, `upsert()`, `saveData()`, atau `insertData()`.
+Mengembalikan unique key dari penulisan insert terakhir yang berhasil dan dilacak melalui `save()`, `upsert()`, `saveData()`, atau `insertData()`.
 
 ```php
 $students->save(['name' => 'Budi']);
@@ -643,14 +659,14 @@ $uuid = $students->getInsertedUniqueId();
 Mengembalikan `null` jika:
 
 - model tidak memiliki `$uniqueKey`;
-- penulisan terakhir adalah update;
-- penulisan gagal.
+- penulisan terakhir yang berhasil dan dilacak adalah update;
+- tidak ada insert ID yang dapat digunakan untuk pencarian fallback.
 
-Jika insert dilakukan langsung melalui `insert()` bawaan, tracker mencoba mencari unique key melalui primary key/insert ID.
+Kegagalan write tidak mengganti tracker dari write berhasil sebelumnya. Jika insert dilakukan langsung melalui `insert()` bawaan, tracker membandingkan insert ID dan mencoba mencari unique key melalui primary key/insert ID.
 
 ### `cleanRelatedCache()`
 
-Cache dibersihkan otomatis setelah write berhasil apabila `$cleanCacheOnSave = true`.
+Cache dibersihkan otomatis setelah operasi wrapper penulisan berhasil apabila `$cleanCacheOnSave = true`. Nilai default `$cleanCacheOnSave` adalah `true`, tetapi pembersihan tetap nonaktif bila `$cachePrefix` bernilai `null` (default).
 
 ```php
 protected ?string $cachePrefix = 'students_';
@@ -662,7 +678,7 @@ BaseModel memanggil:
 cache()->deleteMatching($cachePrefix . '*');
 ```
 
-Jika `$cachePrefix = null`, tidak ada cache yang dibersihkan. Handler cache yang tidak mendukung `deleteMatching()` dilewati.
+Jika `$cachePrefix = null`, tidak ada cache yang dibersihkan. Handler cache yang tidak mendukung `deleteMatching()` dilewati. Method `insert()`, `update()`, `delete()`, `insertBatch()`, atau `updateBatch()` yang dipanggil langsung tidak otomatis memanggil pembersihan cache BaseModel.
 
 Untuk strategi khusus, override protected method:
 
@@ -674,7 +690,7 @@ protected function cleanRelatedCache(): void
 }
 ```
 
-Method yang otomatis membersihkan cache:
+Method yang otomatis memanggil pembersihan cache:
 
 - `upsert()`;
 - `save()`;
@@ -747,6 +763,7 @@ $students
 ```
 
 JOIN dibangun melalui `safeJoin()`. Alias yang sudah pernah ditambahkan tidak ditambahkan dua kali. State JOIN direset setelah `findAll()`, `first()`, dan `countAllResults()`.
+Untuk `countAllResults(false)`, state alias tidak direset karena query builder juga tidak diminta reset.
 
 Override relasi dapat dibuat dengan method:
 
@@ -839,7 +856,7 @@ Jika insert/update gagal, BaseModel mencoba mengambil detail dengan `$this->erro
 Untuk bulk:
 
 - validasi pola/baris dapat menghasilkan `InvalidArgumentException`;
-- rule prohibited dapat menghasilkan `LogicException`;
+- `$allowedFields` kosong dapat menghasilkan `LogicException`;
 - pencocokan strict atau kegagalan batch dapat menghasilkan `RuntimeException`;
 - semua batch dijalankan dalam transaksi dan rollback pada exception.
 
